@@ -11,10 +11,10 @@ use std::{
     time::Duration,
 };
 
-fn waifufetch(nix_info: &NixInfo, args: &WaifuFetchArgs) {
+fn wfetch(nix_info: &NixInfo, args: &WaifuFetchArgs) {
     let mut fastfetch = Command::new("fastfetch");
 
-    let config_jsonc = "/tmp/waifufetch.jsonc";
+    let config_jsonc = "/tmp/wfetch.jsonc";
     create_fastfetch_config(args, nix_info, config_jsonc);
     fastfetch.args(["--config", config_jsonc]);
 
@@ -26,8 +26,8 @@ fn main() {
 
     let nix_info = NixInfo::after();
 
-    // initial display of waifufetch
-    waifufetch(&nix_info, &args);
+    // initial display of wfetch
+    wfetch(&nix_info, &args);
 
     // not showing waifu / wallpaper, no need to wait for signal
     if args.no_socket || (!args.waifu && !args.wallpaper) {
@@ -53,7 +53,7 @@ fn main() {
                 }
                 SIGUSR2 => {
                     let nix_info = NixInfo::after();
-                    waifufetch(&nix_info, &args);
+                    wfetch(&nix_info, &args);
                 }
                 _ => unreachable!(),
             }
