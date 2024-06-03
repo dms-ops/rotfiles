@@ -77,3 +77,7 @@ sh <(curl -L https://raw.githubusercontent.com/dms-ops/rotfiles/master/recover.s
 # Check out `iynaix/dotfiles`
 
 This repo was forked from my friend [Iynaix's config](https://github.com/iynaix/dotfiles)
+
+# Screenshots of the rice
+
+![Rice1](https://github.com/dms-ops/rotfiles/blob/master/rice.png?raw=true)
