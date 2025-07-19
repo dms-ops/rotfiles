@@ -52,7 +52,7 @@ in {
     gh.enable = true;
     git = {
       enable = true;
-      userName = "Sawako Taiga";
+      userName = "Sawako Karin";
       userEmail = "dmytroserdiukov@protonmail.com";
       # GPG SIGNING KEY
       signing = lib.mkIf cfg.enable {
