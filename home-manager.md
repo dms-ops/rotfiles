@@ -1,4 +1,4 @@
-# Dmytro's Home Manager Config
+# Sawako's Home Manager Config
 
 ### Install Nix on Other Linux Distros
 
