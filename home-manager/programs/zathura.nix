@@ -33,7 +33,7 @@
         # just PDF.
         recolor-reverse-video = true;
         selection-clipboard = "clipboard";
-        scroll-step = 20; # default is 40, felt too large per scroll tick
+        scroll-step = 40; # zathura default
       };
     };
   };

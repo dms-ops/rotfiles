@@ -1,27 +1,25 @@
 --- a/zathura/zathura.h
 +++ b/zathura/zathura.h
-@@ -235,6 +235,18 @@
+@@ -235,6 +235,16 @@
    } shortcut;
- 
+
    /**
 +   * Smooth-scroll animation state (see position_set_animated())
 +   */
 +  struct {
-+    guint tick_id;     /**< Active gtk_widget_add_tick_callback() id, or 0 */
-+    gint64 start_time; /**< Frame-clock time the current animation began */
-+    double start_x;    /**< Position animating from (X) */
-+    double start_y;    /**< Position animating from (Y) */
-+    double target_x;   /**< Position animating to (X) */
-+    double target_y;   /**< Position animating to (Y) */
++    guint tick_id;         /**< Active gtk_widget_add_tick_callback() id, or 0 */
++    gint64 last_tick_time; /**< Frame-clock time of the previous tick, or 0 for the first tick */
++    double target_x;       /**< Position currently being animated towards (X) */
++    double target_y;       /**< Position currently being animated towards (Y) */
 +  } scroll_animation;
 +
 +  /**
     * Storage for gestures.
     */
    struct {
-@@ -442,6 +454,19 @@
+@@ -442,6 +452,19 @@
  bool position_set(zathura_t* zathura, double position_x, double position_y);
- 
+
  /**
 + * Animate the document position to the given coordinates over a short,
 + * fixed duration instead of jumping there instantly. Falls back to a plain
@@ -41,19 +39,38 @@
   * @param zathura Zathura session
 --- a/zathura/zathura.c
 +++ b/zathura/zathura.c
-@@ -1714,6 +1714,89 @@
-   return true;
+@@ -1649,6 +1649,150 @@
+   }
  }
- 
-+/* how long a scroll animation takes, in milliseconds */
-+#define SCROLL_ANIMATION_DURATION_MS 150
-+
-+/* cubic ease-out: fast start, gentle settle - avoids both the jarring
-+ * instant teleport and an equally unnatural constant-speed glide */
-+static double scroll_animation_ease(double t) {
-+  const double f = t - 1.0;
-+  return f * f * f + 1.0;
-+}
+
++/* How quickly the glide chases its target: smaller means snappier. This is a
++ * continuous follow-rate rather than a fixed total duration restarted from
++ * scratch on every call - that distinction matters because rapid,
++ * closely-spaced scroll inputs (e.g. a fast-spinning mouse wheel, which
++ * reports many small smooth-scroll deltas rather than one big discrete
++ * step) must never cause the visible position to fall further and further
++ * behind: every frame closes the same *fraction* of whatever the current
++ * gap to the target happens to be, so retargeting mid-glide just smoothly
++ * redirects the chase towards the new destination instead of truncating
++ * and restarting a fixed-duration tween - which is what made the rendered
++ * position lag more and more the faster scrolling happened. */
++#define SCROLL_ANIMATION_TAU_MS 110.0
++/* close enough to the target to stop animating and snap exactly onto it,
++ * expressed in real pixels rather than a fixed ratio: for a long/continuous
++ * document the scrollable range can be millions of pixels tall, where a
++ * fixed ratio epsilon (e.g. 0.0005) corresponds to thousands of real pixels
++ * - far bigger than most single scroll steps - causing the animation to
++ * report "done" on the very first frame regardless of how slow the eased
++ * curve is set to be. */
++#define SCROLL_ANIMATION_EPSILON_PX 1.0
++/* cap on the elapsed time used for a single tick's catch-up: when the
++ * compositor's frame clock delivers ticks at an uneven cadence (e.g.
++ * skipping several vblanks under load), an uncapped dt causes that one
++ * tick to close a disproportionately large fraction of the remaining
++ * distance, which reads as a visible stutter even though the math is
++ * technically time-correct. Clamping dt bounds how big any single catch-up
++ * step can be, smoothing out perceived jitter from irregular tick timing. */
++#define SCROLL_ANIMATION_MAX_DT_MS 20.0
 +
 +static gboolean scroll_animation_tick_cb(GtkWidget* UNUSED(widget), GdkFrameClock* frame_clock, gpointer data) {
 +  zathura_t* zathura = data;
@@ -63,28 +80,50 @@
 +    return G_SOURCE_REMOVE;
 +  }
 +
-+  const gint64 now        = gdk_frame_clock_get_frame_time(frame_clock);
-+  const double elapsed_ms = (double)(now - zathura->scroll_animation.start_time) / 1000.0;
++  const gint64 now = gdk_frame_clock_get_frame_time(frame_clock);
++  /* first tick after (re)starting: assume one frame's worth of time */
++  const double raw_dt_ms = zathura->scroll_animation.last_tick_time > 0
++                            ? (double)(now - zathura->scroll_animation.last_tick_time) / 1000.0
++                            : 1000.0 / 60.0;
++  const double dt_ms = MIN(raw_dt_ms, SCROLL_ANIMATION_MAX_DT_MS);
++  zathura->scroll_animation.last_tick_time = now;
 +
-+  double progress = elapsed_ms / SCROLL_ANIMATION_DURATION_MS;
-+  if (progress >= 1.0) {
-+    progress = 1.0;
-+  }
++  GtkAdjustment* vadj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(zathura->ui.view));
++  GtkAdjustment* hadj = gtk_scrolled_window_get_hadjustment(GTK_SCROLLED_WINDOW(zathura->ui.view));
++  const double cur_x  = zathura_adjustment_get_ratio(hadj);
++  const double cur_y  = zathura_adjustment_get_ratio(vadj);
 +
-+  const double eased = scroll_animation_ease(progress);
-+  const double x = zathura->scroll_animation.start_x +
-+                   (zathura->scroll_animation.target_x - zathura->scroll_animation.start_x) * eased;
-+  const double y = zathura->scroll_animation.start_y +
-+                   (zathura->scroll_animation.target_y - zathura->scroll_animation.start_y) * eased;
++  /* fraction of the remaining distance to close this frame, independent of
++   * the actual time between frames */
++  const double alpha = 1.0 - exp(-dt_ms / SCROLL_ANIMATION_TAU_MS);
++  const double x      = cur_x + (zathura->scroll_animation.target_x - cur_x) * alpha;
++  const double y      = cur_y + (zathura->scroll_animation.target_y - cur_y) * alpha;
 +
-+  zathura_document_widget_set_position_x(zathura->ui.document_widget, x);
-+  zathura_document_widget_set_position_y(zathura->ui.document_widget, y);
-+  refresh_view(zathura);
++  /* convert the pixel epsilon to this axis' ratio units - a fixed ratio
++   * threshold would mean something wildly different for a short document
++   * than for a long one */
++  const double hspan = gtk_adjustment_get_upper(hadj) - gtk_adjustment_get_lower(hadj);
++  const double vspan = gtk_adjustment_get_upper(vadj) - gtk_adjustment_get_lower(vadj);
++  const double eps_x  = hspan > 0.0 ? SCROLL_ANIMATION_EPSILON_PX / hspan : SCROLL_ANIMATION_EPSILON_PX;
++  const double eps_y  = vspan > 0.0 ? SCROLL_ANIMATION_EPSILON_PX / vspan : SCROLL_ANIMATION_EPSILON_PX;
 +
-+  if (progress >= 1.0) {
++  if (fabs(zathura->scroll_animation.target_x - x) < eps_x &&
++      fabs(zathura->scroll_animation.target_y - y) < eps_y) {
 +    zathura->scroll_animation.tick_id = 0;
++    /* snap exactly onto the target and run the full refresh (statusbar,
++     * predecessor surface, adjustments) so nothing drifts */
++    refresh_view(zathura);
 +    return G_SOURCE_REMOVE;
 +  }
++
++  /* Intermediate frame: push the eased position straight to the real
++   * adjustments for the visual glide. The document widget's logical
++   * position (see position_set_animated()) is deliberately NOT touched
++   * here - it already sits at the final target so that a scroll input
++   * arriving mid-glide computes its next step from where the animation is
++   * heading, not from a stale pre-animation value. */
++  zathura_adjustment_set_value_from_ratio(vadj, y);
++  zathura_adjustment_set_value_from_ratio(hadj, x);
 +
 +  return G_SOURCE_CONTINUE;
 +}
@@ -108,39 +147,88 @@
 +    return true;
 +  }
 +
++  /* Cancel current kinetic scrolling, same as position_set() does: without
++   * this, GtkScrolledWindow's own kinetic-scroll controller keeps tracking
++   * a stale position/velocity of its own, which fights our per-frame
++   * programmatic adjustment sets - manifesting as a visible snap at the
++   * start of each new scroll input. */
++  gtk_scrolled_window_set_kinetic_scrolling(GTK_SCROLLED_WINDOW(zathura->ui.view), FALSE);
++  gtk_scrolled_window_set_kinetic_scrolling(GTK_SCROLLED_WINDOW(zathura->ui.view), TRUE);
++
++  /* Retarget in place: deliberately do NOT cancel an already-running tick
++   * or reset last_tick_time. The tick above always reads the real
++   * adjustments' current (possibly mid-glide) value every frame, so simply
++   * updating the target here is enough for it to smoothly redirect towards
++   * the new destination - which is exactly what's needed when scroll
++   * inputs arrive faster than the glide settles. */
++  zathura->scroll_animation.target_x = position_x;
++  zathura->scroll_animation.target_y = position_y;
++
++  /* Immediately advance the document widget's logical position to the
++   * final target instead of waiting for the animation to reach it. Scroll
++   * shortcuts (shortcuts.c) compute their next target as "current logical
++   * position + step": if that stayed behind until the glide finished,
++   * scroll inputs arriving faster than the glide settles (e.g. spinning a
++   * mouse wheel fast) would all read back a stale position and compute too
++   * small a next step, capping scroll speed well below what the input
++   * device can actually drive. Keeping it at the target means every new
++   * input's "+step" stacks correctly; only the rendered position (pushed
++   * into the real adjustments every tick, above) lags behind to produce
++   * the visible glide. */
++  zathura_document_widget_set_position_x(zathura->ui.document_widget, position_x);
++  zathura_document_widget_set_position_y(zathura->ui.document_widget, position_y);
++
++  if (zathura->scroll_animation.tick_id == 0) {
++    zathura->scroll_animation.last_tick_time = 0;
++    zathura->scroll_animation.tick_id        = gtk_widget_add_tick_callback(
++        GTK_WIDGET(zathura->ui.document_widget), scroll_animation_tick_cb, zathura, NULL);
++  }
++
++  return true;
++}
++
+ bool position_set(zathura_t* zathura, double position_x, double position_y) {
+   zathura_document_t* document = zathura_get_document(zathura);
+   if (document == NULL) {
+@@ -1662,6 +1806,17 @@
+     return true;
+   }
+
++  /* A plain, instant position_set() (zoom, TOP/BOTTOM, page jumps, mouse
++   * drag) can run while a position_set_animated() glide is still in
++   * flight. Cancel it - otherwise the still-ticking animation callback
++   * keeps overwriting the adjustments on every subsequent frame, heading
++   * towards its own stale pre-jump target and clobbering the position we
++   * are about to set here. */
 +  if (zathura->scroll_animation.tick_id != 0) {
 +    gtk_widget_remove_tick_callback(GTK_WIDGET(zathura->ui.document_widget), zathura->scroll_animation.tick_id);
 +    zathura->scroll_animation.tick_id = 0;
 +  }
 +
-+  zathura->scroll_animation.start_x  = zathura_document_widget_get_position_x(zathura->ui.document_widget);
-+  zathura->scroll_animation.start_y  = zathura_document_widget_get_position_y(zathura->ui.document_widget);
-+  zathura->scroll_animation.target_x = position_x;
-+  zathura->scroll_animation.target_y = position_y;
-+
-+  GdkFrameClock* frame_clock = gtk_widget_get_frame_clock(GTK_WIDGET(zathura->ui.document_widget));
-+  zathura->scroll_animation.start_time =
-+      frame_clock != NULL ? gdk_frame_clock_get_frame_time(frame_clock) : g_get_monotonic_time();
-+
-+  zathura->scroll_animation.tick_id = gtk_widget_add_tick_callback(
-+      GTK_WIDGET(zathura->ui.document_widget), scroll_animation_tick_cb, zathura, NULL);
-+
-+  return true;
-+}
-+
- void zathura_inputbar_save_adjust_mode(zathura_t* zathura) {
-   g_return_if_fail(zathura != NULL);
-   if (zathura->ui.document_widget == NULL) {
+   // Cancel current kinetic scrolling.
+   // This makes sure that GtkScrolledWindow's internal scroll state is synced to
+   // adjustment values later set by zathura_document_set_position_ functions.
 --- a/zathura/shortcuts.c
 +++ b/zathura/shortcuts.c
-@@ -696,15 +696,15 @@
- 
+@@ -694,17 +694,26 @@
+   const unsigned int page      = zathura_document_get_current_page_number(document);
+   const unsigned int npag      = zathura_document_get_number_of_pages(document);
+
++  /* Base the step on the document widget's logical position, not vadj's
++   * live value: position_set_animated() below can still be mid-glide from
++   * a previous call, in which case the live adjustment lags behind the
++   * logical position - computing from it would under-shoot the target and
++   * cap how fast repeated FULL_UP/FULL_DOWN presses can move. */
++  const double span       = upper - lower;
++  const double step_ratio = span > 0 ? step / span : 0.0;
++  const double pos_y      = zathura_document_widget_get_position_y(zathura->ui.document_widget);
++
    if (down) {
      if (value < maxvalue - 1.0) {
 -      position_set(zathura, zathura_document_widget_get_position_x(zathura->ui.document_widget),
 -                   position_moved_by(vadj, step));
 +      position_set_animated(zathura, zathura_document_widget_get_position_x(zathura->ui.document_widget),
-+                            position_moved_by(vadj, step));
++                            CLAMP(pos_y + step_ratio, 0.0, 1.0));
      } else if (page + 1 < npag) {
        page_set(zathura, page + 1);
      }
@@ -149,16 +237,55 @@
 -      position_set(zathura, zathura_document_widget_get_position_x(zathura->ui.document_widget),
 -                   position_moved_by(vadj, -step));
 +      position_set_animated(zathura, zathura_document_widget_get_position_x(zathura->ui.document_widget),
-+                            position_moved_by(vadj, -step));
++                            CLAMP(pos_y - step_ratio, 0.0, 1.0));
      } else if (page > 0) {
        page_set(zathura, page - 1);
      }
-@@ -912,7 +912,7 @@
+@@ -912,7 +921,7 @@
      }
    }
- 
+
 -  position_set(zathura, pos_x, pos_y);
 +  position_set_animated(zathura, pos_x, pos_y);
    return false;
  }
- 
+
+--- a/zathura/callbacks.c
++++ b/zathura/callbacks.c
+@@ -113,8 +113,18 @@
+   GtkAdjustment* vadjustment   = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(zathura->ui.view));
+   unsigned int page_id         = position_to_page_number(zathura, position_x, page_position_y(vadjustment));
+
+-  zathura_document_widget_set_position_x(zathura->ui.document_widget, position_x);
+-  zathura_document_widget_set_position_y(zathura->ui.document_widget, position_y);
++  /* While our own eased scroll animation (position_set_animated(), see
++   * zathura.c) is actively driving this adjustment towards a target, the
++   * document widget's logical position is deliberately pinned at that
++   * target so a new scroll input arriving mid-glide computes its next step
++   * from there, not from the live, still-lagging render position.
++   * Overwriting it here with the live ratio every frame would reintroduce
++   * exactly the "steps under-shoot and scrolling feels capped" bug the
++   * animation was written to avoid. */
++  if (zathura->scroll_animation.tick_id == 0) {
++    zathura_document_widget_set_position_x(zathura->ui.document_widget, position_x);
++    zathura_document_widget_set_position_y(zathura->ui.document_widget, position_y);
++  }
+   /* In single-page mode the page is selected explicitly so scrolling must not change it */
+   if (in_single_page_mode(zathura) == false) {
+     zathura_document_set_current_page_number(document, page_id);
+@@ -145,8 +155,13 @@
+   const double position_y      = zathura_adjustment_get_ratio(adjustment);
+   const unsigned int page_id   = position_to_page_number(zathura, position_x, page_position_y(adjustment));
+
+-  zathura_document_widget_set_position_x(zathura->ui.document_widget, position_x);
+-  zathura_document_widget_set_position_y(zathura->ui.document_widget, position_y);
++  /* See the matching comment in cb_view_hadjustment_value_changed(): don't
++   * clobber the logical position pinned by an in-flight scroll animation
++   * with the live, still-lagging render position. */
++  if (zathura->scroll_animation.tick_id == 0) {
++    zathura_document_widget_set_position_x(zathura->ui.document_widget, position_x);
++    zathura_document_widget_set_position_y(zathura->ui.document_widget, position_y);
++  }
+   /* In single-page mode the page is selected explicitly so scrolling must not change it */
+   if (in_single_page_mode(zathura) == false) {
+     zathura_document_set_current_page_number(document, page_id);

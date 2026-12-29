@@ -60,6 +60,7 @@
     patchelf
     daemonize
     lftp
+    wev # wayland event viewer, shows keycodes/scancodes
 
     cmus
     devenv

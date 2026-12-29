@@ -54,9 +54,9 @@ in
       -- live: returns the currently-set value, eg. "6000") - used here to step
       -- by +-200K from wherever it currently is, clamped to [1000, 6000]
       -- (6000 is hyprsunset's own neutral/no-filter default).
-      hl.bind("SUPER + CTRL + a", hl.dsp.exec_cmd("sh -c 'cur=$(hyprctl hyprsunset temperature); [[ $cur =~ ^[0-9]+$ ]] || cur=6000; new=$((cur - 200)); [ $new -lt 1000 ] && new=1000; hyprctl hyprsunset temperature $new'"))
+      hl.bind("SUPER + CTRL + a", hl.dsp.exec_cmd("sh -c 'cur=$(hyprctl hyprsunset temperature); [[ $cur =~ ^[0-9]+$ ]] || cur=6000; new=$((cur + 200)); [ $new -gt 6000 ] && new=6000; hyprctl hyprsunset temperature $new'"))
       hl.bind("SUPER + CTRL + s", hl.dsp.exec_cmd("hyprctl hyprsunset identity"))
-      hl.bind("SUPER + CTRL + d", hl.dsp.exec_cmd("sh -c 'cur=$(hyprctl hyprsunset temperature); [[ $cur =~ ^[0-9]+$ ]] || cur=6000; new=$((cur + 200)); [ $new -gt 6000 ] && new=6000; hyprctl hyprsunset temperature $new'"))
+      hl.bind("SUPER + CTRL + d", hl.dsp.exec_cmd("sh -c 'cur=$(hyprctl hyprsunset temperature); [[ $cur =~ ^[0-9]+$ ]] || cur=6000; new=$((cur - 200)); [ $new -lt 1000 ] && new=1000; hyprctl hyprsunset temperature $new'"))
       -- focus
       hl.bind("SUPER + h", hl.dsp.focus({ direction = "left" }))
       hl.bind("SUPER + l", hl.dsp.focus({ direction = "right" }))

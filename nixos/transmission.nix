@@ -111,6 +111,21 @@ in
 
     systemd.tmpfiles.rules = [ "d ${downloadDir} 755 ${user} users - " ];
 
+    # transmission's systemd unit runs under ProtectSystem=strict +
+    # ProtectHome=read-only, so moving a completed torrent out of downloadDir
+    # into the media library (/md/wdc-data, /md/wdc-okii) fails with EROFS -
+    # those mounts aren't in the unit's writable allowlist by default.
+    systemd.services.transmission = {
+      unitConfig.RequiresMountsFor = [
+        "/md/wdc-data"
+        "/md/wdc-okii"
+      ];
+      serviceConfig.ReadWritePaths = [
+        "/md/wdc-data"
+        "/md/wdc-okii"
+      ];
+    };
+
     # setup port forwarding
     networking.firewall.allowedTCPPorts = [
       51413
