@@ -52,6 +52,8 @@ in {
   programs = {
     gh.enable = true;
     git = {
+      # private, persisted, not in this repo
+      includes = [ { path = "~/.config/git-private/config"; } ];
       enable = true;
       # GPG SIGNING KEY
       signing = lib.mkIf cfg.enable {
@@ -149,6 +151,7 @@ in {
 
   custom.persist = {
     home.directories = [
+      ".config/git-private"
       ".config/systemd"
       ".codex"
     ];

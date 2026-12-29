@@ -29,7 +29,7 @@ lib.mkMerge [
     sops.secrets."github_token-ds".owner = user;
 
     # wrap gh to set GITHUB_TOKEN, picking the account by GH_ACCOUNT
-    # (default: ds = dms-ops, "alt" = alt).
+    # (default: ds; "alt" = the second account).
     # A token that is already set (GITHUB_TOKEN or GH_TOKEN) is never overridden.
     hm.programs.gh.package = pkgs.symlinkJoin {
       name = "gh";
@@ -39,7 +39,7 @@ lib.mkMerge [
         wrapProgram $out/bin/gh --run '
           if [ -z "$GITHUB_TOKEN" ] && [ -z "$GH_TOKEN" ]; then
             case "''${GH_ACCOUNT:-ds}" in
-              alt) f=${config.sops.secrets.github_token.path} ;;
+              alt)     f=${config.sops.secrets.github_token.path} ;;
               *)       f=${config.sops.secrets."github_token-ds".path} ;;
             esac
             export GITHUB_TOKEN=$(cat "$f")

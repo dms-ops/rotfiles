@@ -149,7 +149,7 @@
     # Copy over id string after similar characters 'sec dsa2048/', text after '/'
     git = {
       enable = true;
-      git-keyid = "80A56B918CFA5155";
+      git-keyid = "C6580E0EFAB6E7A8";
     };
 
     persist = {
