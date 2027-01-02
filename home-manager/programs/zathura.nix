@@ -22,7 +22,7 @@
         statusbar-v-padding = 0;
         page-padding = 1;
         adjust-open = "best-fit";
-        recolor = false; # invert by default
+        recolor = true; # invert by default
         # Skip recoloring inside detected image regions (zathura/render.c:
         # "If it's inside an image don't recolor") - without this, the `i`
         # recolor toggle inverts embedded images along with the page
@@ -80,7 +80,7 @@
       set recolor-lightcolor          "{{color0}}"
       set recolor-darkcolor           "{{color15}}"
 
-      set recolor                     "false"
+      set recolor                     "true"
       set recolor-keephue             "false"
     '';
     target = "${config.xdg.cacheHome}/wallust/zathurarc";

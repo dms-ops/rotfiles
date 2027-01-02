@@ -15,6 +15,10 @@
       pkgs.openseeface
       pkgs.fspy
 
+      # for the MCP for Blender addon (ahujasid/mcp-for-blender), which lets
+      # Claude Code drive an open Blender session directly
+      pkgs.uv
+
       # pkgs.gimp
     ];
 

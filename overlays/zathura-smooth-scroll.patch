@@ -1,8 +1,16 @@
 --- a/zathura/zathura.h
 +++ b/zathura/zathura.h
-@@ -235,6 +235,16 @@
+@@ -220,6 +220,7 @@
+     struct {
+       int x;
+       int y;
++      gint64 press_time_us; /**< Monotonic time of the last BUTTON_PRESS, for the click-vs-hold duration check */
+     } mouse;
+     struct {
+       unsigned int pages;
+@@ -235,6 +236,29 @@
    } shortcut;
-
+ 
    /**
 +   * Smooth-scroll animation state (see position_set_animated())
 +   */
@@ -14,12 +22,25 @@
 +  } scroll_animation;
 +
 +  /**
++   * Browser-style middle-click autoscroll state (see zathura_autoscroll_start())
++   */
++  struct {
++    bool active;           /**< Whether autoscroll is currently armed */
++    double anchor_x;        /**< View-local point autoscroll was armed at (X) */
++    double anchor_y;        /**< View-local point autoscroll was armed at (Y) */
++    double pointer_x;       /**< Latest view-local pointer position while active (X) */
++    double pointer_y;       /**< Latest view-local pointer position while active (Y) */
++    guint tick_id;          /**< Active gtk_widget_add_tick_callback() id, or 0 */
++    gint64 last_tick_time;  /**< Frame-clock time of the previous tick, or 0 for the first tick */
++  } autoscroll;
++
++  /**
     * Storage for gestures.
     */
    struct {
-@@ -442,6 +452,19 @@
+@@ -442,6 +466,78 @@
  bool position_set(zathura_t* zathura, double position_x, double position_y);
-
+ 
  /**
 + * Animate the document position to the given coordinates over a short,
 + * fixed duration instead of jumping there instantly. Falls back to a plain
@@ -34,15 +55,83 @@
 +bool position_set_animated(zathura_t* zathura, double position_x, double position_y);
 +
 +/**
++ * Enable or disable writing a per-tick smooth-scroll animation debug trace
++ * to the given file (see --debug-log in main.c). Intended for diagnosing
++ * scroll stutter/jitter; has no effect on normal operation beyond a NULL
++ * check per tick when disabled.
++ *
++ * @param path Path to the log file to write to, or NULL to disable tracing
++ *   and close any previously opened log file
++ */
++void zathura_set_scroll_debug_log(const char* path);
++
++/**
++ * Write a single line to the smooth-scroll animation debug log, if enabled
++ * (see zathura_set_scroll_debug_log). No-op when logging is disabled. Lets
++ * other translation units (e.g. callbacks.c) append to the same trace
++ * without exposing the underlying file handle.
++ *
++ * @param fmt printf-style format string (no trailing newline needed)
++ */
++void zathura_scroll_debug_log_line(const char* fmt, ...) G_GNUC_PRINTF(1, 2);
++
++/**
++ * Whether browser-style middle-click autoscroll is currently active.
++ *
++ * @param zathura Zathura session
++ * @return true if active
++ */
++bool zathura_autoscroll_is_active(zathura_t* zathura);
++
++/**
++ * Arm browser-style autoscroll: a click (not drag) on the view starts a
++ * mode where moving the pointer away from the click point scrolls
++ * continuously, proportional to the distance - exactly like middle-click
++ * autoscroll in a browser. Cancel with zathura_autoscroll_cancel().
++ *
++ * @param zathura Zathura session
++ * @param anchor_x View-local X coordinate the click occurred at
++ * @param anchor_y View-local Y coordinate the click occurred at
++ */
++void zathura_autoscroll_start(zathura_t* zathura, double anchor_x, double anchor_y);
++
++/**
++ * Cancel browser-style autoscroll if active (restores the cursor and stops
++ * scrolling); a no-op otherwise.
++ *
++ * @param zathura Zathura session
++ */
++void zathura_autoscroll_cancel(zathura_t* zathura);
++
++/**
++ * Update the pointer position used to drive an active autoscroll; a no-op
++ * if autoscroll is not currently active.
++ *
++ * @param zathura Zathura session
++ * @param x View-local X coordinate of the pointer
++ * @param y View-local Y coordinate of the pointer
++ */
++void zathura_autoscroll_set_pointer(zathura_t* zathura, double x, double y);
++
++/**
   * Refresh the page view
   *
   * @param zathura Zathura session
 --- a/zathura/zathura.c
 +++ b/zathura/zathura.c
-@@ -1649,6 +1649,150 @@
+@@ -5,6 +5,8 @@
+ #include <glib-object.h>
+ #include <glib.h>
+ #include <errno.h>
++#include <stdarg.h>
++#include <stdio.h>
+ #include <stdlib.h>
+ #include <math.h>
+ #include <string.h>
+@@ -1649,6 +1651,223 @@
    }
  }
-
+ 
 +/* How quickly the glide chases its target: smaller means snappier. This is a
 + * continuous follow-rate rather than a fixed total duration restarted from
 + * scratch on every call - that distinction matters because rapid,
@@ -54,7 +143,7 @@
 + * redirects the chase towards the new destination instead of truncating
 + * and restarting a fixed-duration tween - which is what made the rendered
 + * position lag more and more the faster scrolling happened. */
-+#define SCROLL_ANIMATION_TAU_MS 110.0
++#define SCROLL_ANIMATION_TAU_MS 165.0
 +/* close enough to the target to stop animating and snap exactly onto it,
 + * expressed in real pixels rather than a fixed ratio: for a long/continuous
 + * document the scrollable range can be millions of pixels tall, where a
@@ -63,19 +152,64 @@
 + * report "done" on the very first frame regardless of how slow the eased
 + * curve is set to be. */
 +#define SCROLL_ANIMATION_EPSILON_PX 1.0
-+/* cap on the elapsed time used for a single tick's catch-up: when the
-+ * compositor's frame clock delivers ticks at an uneven cadence (e.g.
-+ * skipping several vblanks under load), an uncapped dt causes that one
-+ * tick to close a disproportionately large fraction of the remaining
-+ * distance, which reads as a visible stutter even though the math is
-+ * technically time-correct. Clamping dt bounds how big any single catch-up
-+ * step can be, smoothing out perceived jitter from irregular tick timing. */
-+#define SCROLL_ANIMATION_MAX_DT_MS 20.0
++/* cap on the elapsed time used for a single tick's catch-up. This is a pure
++ * exponential decay toward a fixed target, so a large dt cannot cause
++ * overshoot (alpha asymptotically approaches but never exceeds 1) - ordinary
++ * frame delays of tens of ms are handled correctly by the time-correct math
++ * and need no clamp at all. The only real failure mode is a genuinely long
++ * stall (window minimized/unmapped for seconds), where an unclamped dt would
++ * make alpha ~1 and the view would "snap" straight to target the instant
++ * ticks resume. Keep the clamp high enough to stay out of the way of normal
++ * (even heavily loaded, e.g. fullscreen) frame delivery and only catch that
++ * pathological case. */
++#define SCROLL_ANIMATION_MAX_DT_MS 250.0
++
++/* Optional per-tick trace file for diagnosing scroll animation jitter/stutter,
++ * enabled via --debug-log on the command line (see main.c). NULL (the
++ * default) disables tracing entirely, at the cost of one NULL check per
++ * tick/call. */
++static FILE* scroll_debug_log = NULL;
++
++void zathura_set_scroll_debug_log(const char* path) {
++  if (scroll_debug_log != NULL) {
++    fclose(scroll_debug_log);
++    scroll_debug_log = NULL;
++  }
++
++  if (path == NULL) {
++    return;
++  }
++
++  scroll_debug_log = g_fopen(path, "w");
++  if (scroll_debug_log == NULL) {
++    girara_error("Failed to open scroll debug log '%s': %s", path, strerror(errno));
++    return;
++  }
++
++  /* line-buffer so a crash or freeze during the very stutter being
++   * diagnosed doesn't lose the last few ticks to a stdio buffer */
++  setvbuf(scroll_debug_log, NULL, _IOLBF, 0);
++}
++
++void zathura_scroll_debug_log_line(const char* fmt, ...) {
++  if (scroll_debug_log == NULL) {
++    return;
++  }
++
++  va_list args;
++  va_start(args, fmt);
++  vfprintf(scroll_debug_log, fmt, args);
++  va_end(args);
++  fputc('\n', scroll_debug_log);
++}
 +
 +static gboolean scroll_animation_tick_cb(GtkWidget* UNUSED(widget), GdkFrameClock* frame_clock, gpointer data) {
 +  zathura_t* zathura = data;
 +
 +  if (!zathura_has_document(zathura)) {
++    if (scroll_debug_log != NULL) {
++      fprintf(scroll_debug_log, "tick ABORT: no document\n");
++    }
 +    zathura->scroll_animation.tick_id = 0;
 +    return G_SOURCE_REMOVE;
 +  }
@@ -107,9 +241,19 @@
 +  const double eps_x  = hspan > 0.0 ? SCROLL_ANIMATION_EPSILON_PX / hspan : SCROLL_ANIMATION_EPSILON_PX;
 +  const double eps_y  = vspan > 0.0 ? SCROLL_ANIMATION_EPSILON_PX / vspan : SCROLL_ANIMATION_EPSILON_PX;
 +
++  if (scroll_debug_log != NULL) {
++    fprintf(scroll_debug_log,
++            "tick raw_dt=%.2f dt=%.2f a=%.3f cur_y=%.6f tgt_y=%.6f new_y=%.6f gap=%.8f eps=%.8f vspan=%.1f\n",
++            raw_dt_ms, dt_ms, alpha, cur_y, zathura->scroll_animation.target_y, y,
++            fabs(zathura->scroll_animation.target_y - y), eps_y, vspan);
++  }
++
 +  if (fabs(zathura->scroll_animation.target_x - x) < eps_x &&
 +      fabs(zathura->scroll_animation.target_y - y) < eps_y) {
 +    zathura->scroll_animation.tick_id = 0;
++    if (scroll_debug_log != NULL) {
++      fprintf(scroll_debug_log, "tick DONE\n");
++    }
 +    /* snap exactly onto the target and run the full refresh (statusbar,
 +     * predecessor surface, adjustments) so nothing drifts */
 +    refresh_view(zathura);
@@ -136,13 +280,28 @@
 +    return false;
 +  }
 +
-+  /* negative values are position_set()'s "compute it for me" sentinel -
-+   * there's no concrete target yet to animate towards, so defer to it */
-+  if (position_x < 0 || position_y < 0) {
-+    return position_set(zathura, position_x, position_y);
++  if (scroll_debug_log != NULL) {
++    fprintf(scroll_debug_log, "position_set_animated tgt_y=%.6f tick_before=%u\n", position_y,
++            zathura->scroll_animation.tick_id);
 +  }
 +
++  /* Unlike position_set(), none of this function's real callers ever pass
++   * -1 meaning "compute it for me" - they always pass a concrete ratio.
++   * Treating an accidental out-of-range value (eg. from boundary/reflection
++   * math in shortcuts.c under an unusual viewport/document size ratio) as
++   * that sentinel silently fell through to a plain, non-animated
++   * position_set() - killing the glide with no trace of why. Clamp instead
++   * so an edge-case value still animates normally. */
++  if (scroll_debug_log != NULL && (position_x < 0 || position_x > 1 || position_y < 0 || position_y > 1)) {
++    fprintf(scroll_debug_log, "  clamping out-of-range target x=%.6f y=%.6f\n", position_x, position_y);
++  }
++  position_x = CLAMP(position_x, 0.0, 1.0);
++  position_y = CLAMP(position_y, 0.0, 1.0);
++
 +  if (zathura_document_widget_mode_change_pending(zathura->ui.document_widget)) {
++    if (scroll_debug_log != NULL) {
++      fprintf(scroll_debug_log, "  early-return: mode_change_pending\n");
++    }
 +    girara_debug("Handling position change while processing page mode change.");
 +    return true;
 +  }
@@ -182,6 +341,9 @@
 +    zathura->scroll_animation.last_tick_time = 0;
 +    zathura->scroll_animation.tick_id        = gtk_widget_add_tick_callback(
 +        GTK_WIDGET(zathura->ui.document_widget), scroll_animation_tick_cb, zathura, NULL);
++    if (scroll_debug_log != NULL) {
++      fprintf(scroll_debug_log, "  armed new tick_id=%u\n", zathura->scroll_animation.tick_id);
++    }
 +  }
 +
 +  return true;
@@ -190,10 +352,10 @@
  bool position_set(zathura_t* zathura, double position_x, double position_y) {
    zathura_document_t* document = zathura_get_document(zathura);
    if (document == NULL) {
-@@ -1662,6 +1806,17 @@
+@@ -1662,6 +1881,28 @@
      return true;
    }
-
+ 
 +  /* A plain, instant position_set() (zoom, TOP/BOTTOM, page jumps, mouse
 +   * drag) can run while a position_set_animated() glide is still in
 +   * flight. Cancel it - otherwise the still-ticking animation callback
@@ -201,6 +363,17 @@
 +   * towards its own stale pre-jump target and clobbering the position we
 +   * are about to set here. */
 +  if (zathura->scroll_animation.tick_id != 0) {
++    if (scroll_debug_log != NULL) {
++      /* print the caller as an offset from position_set_animated, a known
++       * exported symbol in this same binary - ASLR shifts the whole image
++       * uniformly, so this offset is stable across runs and can be mapped
++       * back to a source location with nm/addr2line without needing to
++       * know the load base. */
++      const long caller_offset =
++          (long)((const char*)__builtin_return_address(0) - (const char*)position_set_animated);
++      fprintf(scroll_debug_log, "position_set: cancelling tick_id=%u caller_offset=%ld\n",
++              zathura->scroll_animation.tick_id, caller_offset);
++    }
 +    gtk_widget_remove_tick_callback(GTK_WIDGET(zathura->ui.document_widget), zathura->scroll_animation.tick_id);
 +    zathura->scroll_animation.tick_id = 0;
 +  }
@@ -208,12 +381,258 @@
    // Cancel current kinetic scrolling.
    // This makes sure that GtkScrolledWindow's internal scroll state is synced to
    // adjustment values later set by zathura_document_set_position_ functions.
+@@ -1735,6 +1976,137 @@
+   zathura->ui.inputbar_adjust_mode = ZATHURA_ADJUST_NONE;
+ }
+ 
++/* browser-style middle-click autoscroll: no deliberate glide-to-target like
++ * position_set_animated() above, just a continuous velocity proportional to
++ * how far the pointer has moved from the point autoscroll was armed at -
++ * below this many pixels of displacement, no scrolling happens at all. */
++#define AUTOSCROLL_DEADZONE_PX 12.0
++/* scroll speed (px/sec) added per px of displacement past the deadzone */
++#define AUTOSCROLL_SPEED_GAIN 6.0
++#define AUTOSCROLL_MAX_SPEED_PX_PER_SEC 1500.0
++
++static gboolean autoscroll_tick_cb(GtkWidget* UNUSED(widget), GdkFrameClock* frame_clock, gpointer data) {
++  zathura_t* zathura = data;
++
++  if (!zathura_has_document(zathura) || zathura->autoscroll.active == false) {
++    zathura->autoscroll.tick_id = 0;
++    return G_SOURCE_REMOVE;
++  }
++
++  /* A position_set_animated() glide (from a key/mouse scroll just before
++   * autoscroll started, or a wheel scroll while it's running) ticks on the
++   * same adjustments we are about to move directly. Left running, it keeps
++   * pulling the value back towards its own stale target every frame and
++   * fights the pixel pushes below - the net effect looks like autoscroll
++   * is "stuck". Cancel it unconditionally, every tick, so it can never
++   * fight us. */
++  if (zathura->scroll_animation.tick_id != 0) {
++    if (scroll_debug_log != NULL) {
++      fprintf(scroll_debug_log, "autoscroll tick: cancelling fighting scroll_animation tick_id=%u\n",
++              zathura->scroll_animation.tick_id);
++    }
++    gtk_widget_remove_tick_callback(GTK_WIDGET(zathura->ui.document_widget), zathura->scroll_animation.tick_id);
++    zathura->scroll_animation.tick_id = 0;
++  }
++
++  const gint64 now = gdk_frame_clock_get_frame_time(frame_clock);
++  const double dt_ms =
++      zathura->autoscroll.last_tick_time > 0 ? (double)(now - zathura->autoscroll.last_tick_time) / 1000.0 : 1000.0 / 60.0;
++  zathura->autoscroll.last_tick_time = now;
++
++  const double dx   = zathura->autoscroll.pointer_x - zathura->autoscroll.anchor_x;
++  const double dy   = zathura->autoscroll.pointer_y - zathura->autoscroll.anchor_y;
++  const double dist = sqrt(dx * dx + dy * dy);
++
++  if (dist > AUTOSCROLL_DEADZONE_PX) {
++    const double excess = dist - AUTOSCROLL_DEADZONE_PX;
++    const double speed   = MIN(excess * AUTOSCROLL_SPEED_GAIN, AUTOSCROLL_MAX_SPEED_PX_PER_SEC);
++    const double vx       = speed * dx / dist;
++    const double vy       = speed * dy / dist;
++
++    GtkAdjustment* hadj = gtk_scrolled_window_get_hadjustment(GTK_SCROLLED_WINDOW(zathura->ui.view));
++    GtkAdjustment* vadj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(zathura->ui.view));
++    const double before_x = gtk_adjustment_get_value(hadj);
++    const double before_y = gtk_adjustment_get_value(vadj);
++    const double want_x   = before_x + vx * dt_ms / 1000.0;
++    const double want_y   = before_y + vy * dt_ms / 1000.0;
++    /* gtk_adjustment_set_value() clamps into [lower, upper - page_size] on
++     * its own, so running into the top/bottom of the document just stops
++     * scrolling there instead of erroring or wrapping */
++    gtk_adjustment_set_value(hadj, want_x);
++    gtk_adjustment_set_value(vadj, want_y);
++    if (scroll_debug_log != NULL) {
++      fprintf(scroll_debug_log,
++              "autoscroll tick dt=%.2f dx=%.2f dy=%.2f dist=%.2f vy=%.1f before_y=%.2f want_y=%.2f after_y=%.2f "
++              "upper_y=%.2f page_y=%.2f\n",
++              dt_ms, dx, dy, dist, vy, before_y, want_y, gtk_adjustment_get_value(vadj), gtk_adjustment_get_upper(vadj),
++              gtk_adjustment_get_page_size(vadj));
++    }
++  } else if (scroll_debug_log != NULL) {
++    fprintf(scroll_debug_log, "autoscroll tick dt=%.2f dx=%.2f dy=%.2f dist=%.2f (within deadzone)\n", dt_ms, dx, dy,
++            dist);
++  }
++
++  return G_SOURCE_CONTINUE;
++}
++
++bool zathura_autoscroll_is_active(zathura_t* zathura) {
++  return zathura != NULL && zathura->autoscroll.active;
++}
++
++void zathura_autoscroll_start(zathura_t* zathura, double anchor_x, double anchor_y) {
++  if (zathura == NULL || zathura->ui.document_widget == NULL || zathura_has_document(zathura) == false) {
++    return;
++  }
++  /* defensively tear down a previous instance first so we never leak a
++   * tick callback if this is somehow called while already active */
++  zathura_autoscroll_cancel(zathura);
++
++  zathura->autoscroll.active          = true;
++  zathura->autoscroll.anchor_x        = anchor_x;
++  zathura->autoscroll.anchor_y        = anchor_y;
++  zathura->autoscroll.pointer_x       = anchor_x;
++  zathura->autoscroll.pointer_y       = anchor_y;
++  zathura->autoscroll.last_tick_time  = 0;
++  zathura->autoscroll.tick_id =
++      gtk_widget_add_tick_callback(GTK_WIDGET(zathura->ui.document_widget), autoscroll_tick_cb, zathura, NULL);
++
++  gtk_widget_set_cursor_from_name(GTK_WIDGET(zathura->ui.view), "all-scroll");
++
++  if (scroll_debug_log != NULL) {
++    fprintf(scroll_debug_log, "autoscroll START anchor=(%.2f,%.2f) tick_id=%u\n", anchor_x, anchor_y,
++            zathura->autoscroll.tick_id);
++  }
++}
++
++void zathura_autoscroll_cancel(zathura_t* zathura) {
++  if (zathura == NULL || zathura->autoscroll.active == false) {
++    return;
++  }
++
++  if (scroll_debug_log != NULL) {
++    fprintf(scroll_debug_log, "autoscroll CANCEL tick_id=%u\n", zathura->autoscroll.tick_id);
++  }
++
++  zathura->autoscroll.active = false;
++  if (zathura->autoscroll.tick_id != 0) {
++    gtk_widget_remove_tick_callback(GTK_WIDGET(zathura->ui.document_widget), zathura->autoscroll.tick_id);
++    zathura->autoscroll.tick_id = 0;
++  }
++  gtk_widget_set_cursor(GTK_WIDGET(zathura->ui.view), NULL);
++}
++
++void zathura_autoscroll_set_pointer(zathura_t* zathura, double x, double y) {
++  if (zathura == NULL || zathura->autoscroll.active == false) {
++    return;
++  }
++  zathura->autoscroll.pointer_x = x;
++  zathura->autoscroll.pointer_y = y;
++  if (scroll_debug_log != NULL) {
++    fprintf(scroll_debug_log, "autoscroll pointer=(%.2f,%.2f)\n", x, y);
++  }
++}
++
+ void refresh_view(zathura_t* zathura) {
+   g_return_if_fail(zathura != NULL);
+ 
 --- a/zathura/shortcuts.c
 +++ b/zathura/shortcuts.c
-@@ -694,17 +694,26 @@
+@@ -128,6 +128,9 @@
+   g_return_val_if_fail(session->global.data != NULL, false);
+   zathura_t* zathura = session->global.data;
+ 
++  /* Escape cancels browser-style autoscroll, same as in a browser */
++  zathura_autoscroll_cancel(zathura);
++
+   if (zathura_has_document(zathura)) {
+     zathura_document_t* document = zathura_get_document(zathura);
+     bool clear_search            = true;
+@@ -400,16 +403,9 @@
+   return false;
+ }
+ 
+-/* turn a movement in pixels into the position it leads to */
+-static double position_moved_by(GtkAdjustment* adjustment, double pixels) {
+-  const double span = gtk_adjustment_get_upper(adjustment) - gtk_adjustment_get_lower(adjustment);
+-  if (span <= 0) {
+-    return zathura_adjustment_get_ratio(adjustment);
+-  }
+-
+-  /* keep the ratio within the valid range */
+-  return CLAMP(zathura_adjustment_get_ratio(adjustment) + pixels / span, 0.0, 1.0);
+-}
++/* a middle-button press lasting at least this long, before release, counts
++ * as a hold rather than a click - see sc_mouse_scroll() */
++#define MOUSE_CLICK_DURATION_THRESHOLD_US (300 * 1000)
+ 
+ bool sc_mouse_scroll(girara_session_t* session, girara_argument_t* argument, girara_event_t* event, unsigned int t) {
+   g_return_val_if_fail(session != NULL, false);
+@@ -422,8 +418,17 @@
+     return false;
+   }
+ 
+-  GtkAdjustment* x_adj = NULL;
+-  GtkAdjustment* y_adj = NULL;
++  /* Any wheel input cancels an active browser-style autoscroll instead of
++   * also scrolling from this same tick - matches how autoscroll behaves in
++   * a browser (scrolling the wheel ends autoscroll, it doesn't also scroll
++   * further). */
++  if (zathura_autoscroll_is_active(zathura) &&
++      (event->type == GIRARA_EVENT_SCROLL_UP || event->type == GIRARA_EVENT_SCROLL_DOWN ||
++       event->type == GIRARA_EVENT_SCROLL_LEFT || event->type == GIRARA_EVENT_SCROLL_RIGHT ||
++       event->type == GIRARA_EVENT_SCROLL_BIDIRECTIONAL)) {
++    zathura_autoscroll_cancel(zathura);
++    return true;
++  }
+ 
+   switch (event->type) {
+     /* scroll */
+@@ -434,28 +439,39 @@
+   case GIRARA_EVENT_SCROLL_BIDIRECTIONAL:
+     return sc_scroll(session, argument, event, t);
+ 
+-    /* drag */
++    /* browser-style middle-click autoscroll: a press always arms it (or,
++     * if a previous click already left it toggled on, cancels it instead -
++     * a second click toggles off). Whether it then keeps running past this
++     * release (a click) or stops the moment the button comes up (a hold)
++     * is decided below in BUTTON_RELEASE by how long the press lasted. */
+   case GIRARA_EVENT_BUTTON_PRESS:
+-    zathura->shortcut.mouse.x = event->x;
+-    zathura->shortcut.mouse.y = event->y;
++    if (zathura_autoscroll_is_active(zathura)) {
++      zathura_autoscroll_cancel(zathura);
++      break;
++    }
++    zathura->shortcut.mouse.press_time_us = g_get_monotonic_time();
++    zathura_autoscroll_start(zathura, event->x, event->y);
+     break;
+-  case GIRARA_EVENT_BUTTON_RELEASE:
+-    zathura->shortcut.mouse.x = 0;
+-    zathura->shortcut.mouse.y = 0;
++  case GIRARA_EVENT_BUTTON_RELEASE: {
++    if (zathura_autoscroll_is_active(zathura) == false) {
++      /* already toggled off by the re-press above - nothing to do */
++      break;
++    }
++    const gint64 held_us = g_get_monotonic_time() - zathura->shortcut.mouse.press_time_us;
++    zathura_scroll_debug_log_line("sc_mouse_scroll RELEASE held_us=%ld threshold_us=%d", (long)held_us,
++                                  MOUSE_CLICK_DURATION_THRESHOLD_US);
++    if (held_us >= MOUSE_CLICK_DURATION_THRESHOLD_US) {
++      /* held long enough to count as a hold, not a click: stop the moment
++       * the button comes back up */
++      zathura_autoscroll_cancel(zathura);
++    }
++    /* otherwise this was a quick click: leave it running until the next
++     * click, a click of any other button, a scroll, or Escape */
+     break;
++  }
+   case GIRARA_EVENT_MOTION_NOTIFY:
+-    x_adj = gtk_scrolled_window_get_hadjustment(GTK_SCROLLED_WINDOW(zathura->ui.view));
+-    y_adj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(zathura->ui.view));
+-
+-    if (x_adj == NULL || y_adj == NULL) {
+-      return false;
+-    }
+-
+-    position_set(zathura, position_moved_by(x_adj, zathura->shortcut.mouse.x - event->x),
+-                 position_moved_by(y_adj, zathura->shortcut.mouse.y - event->y));
+-    /* save the current cursor position so the next motion event measures only the new movement */
+-    zathura->shortcut.mouse.x = event->x;
+-    zathura->shortcut.mouse.y = event->y;
++    /* a no-op while autoscroll isn't active */
++    zathura_autoscroll_set_pointer(zathura, event->x, event->y);
+     break;
+ 
+     /* unhandled events */
+@@ -694,17 +710,26 @@
    const unsigned int page      = zathura_document_get_current_page_number(document);
    const unsigned int npag      = zathura_document_get_number_of_pages(document);
-
+ 
 +  /* Base the step on the document widget's logical position, not vadj's
 +   * live value: position_set_animated() below can still be mid-glide from
 +   * a previous call, in which case the live adjustment lags behind the
@@ -241,21 +660,24 @@
      } else if (page > 0) {
        page_set(zathura, page - 1);
      }
-@@ -912,7 +921,7 @@
+@@ -912,7 +937,10 @@
      }
    }
-
+ 
 -  position_set(zathura, pos_x, pos_y);
++  zathura_scroll_debug_log_line(
++      "sc_scroll pos_x=%.6f pos_y=%.6f view_w=%u view_h=%u doc_w=%u doc_h=%u end_x=%.6f end_y=%.6f wrap=%d", pos_x,
++      pos_y, view_width, view_height, doc_width, doc_height, end_x, end_y, scroll_wrap ? 1 : 0);
 +  position_set_animated(zathura, pos_x, pos_y);
    return false;
  }
-
+ 
 --- a/zathura/callbacks.c
 +++ b/zathura/callbacks.c
 @@ -113,8 +113,18 @@
    GtkAdjustment* vadjustment   = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(zathura->ui.view));
    unsigned int page_id         = position_to_page_number(zathura, position_x, page_position_y(vadjustment));
-
+ 
 -  zathura_document_widget_set_position_x(zathura->ui.document_widget, position_x);
 -  zathura_document_widget_set_position_y(zathura->ui.document_widget, position_y);
 +  /* While our own eased scroll animation (position_set_animated(), see
@@ -276,7 +698,7 @@
 @@ -145,8 +155,13 @@
    const double position_y      = zathura_adjustment_get_ratio(adjustment);
    const unsigned int page_id   = position_to_page_number(zathura, position_x, page_position_y(adjustment));
-
+ 
 -  zathura_document_widget_set_position_x(zathura->ui.document_widget, position_x);
 -  zathura_document_widget_set_position_y(zathura->ui.document_widget, position_y);
 +  /* See the matching comment in cb_view_hadjustment_value_changed(): don't
@@ -289,3 +711,128 @@
    /* In single-page mode the page is selected explicitly so scrolling must not change it */
    if (in_single_page_mode(zathura) == false) {
      zathura_document_set_current_page_number(document, page_id);
+@@ -231,8 +246,18 @@
+   const double position_x = zathura_document_widget_get_position_x(zathura->ui.document_widget);
+   const double position_y = zathura_document_widget_get_position_y(zathura->ui.document_widget);
+ 
+-  zathura_adjustment_set_value_from_ratio(vadj, position_y);
+-  zathura_adjustment_set_value_from_ratio(hadj, position_x);
++  /* While our own eased scroll animation (position_set_animated(), see
++   * zathura.c) is driving these adjustments, the document widget's logical
++   * position is pinned at the animation's target, not its current
++   * mid-glide value. Snapping the real adjustments to it here - as any
++   * other refresh_view() caller (zoom, rotate, goto, resize, ...) can
++   * trigger mid-scroll - would skip straight to the target and visibly cut
++   * the glide short. Leave the adjustments alone; the tick callback is
++   * already pushing them towards that same target every frame. */
++  if (zathura->scroll_animation.tick_id == 0) {
++    zathura_adjustment_set_value_from_ratio(vadj, position_y);
++    zathura_adjustment_set_value_from_ratio(hadj, position_x);
++  }
+ 
+   statusbar_page_number_update(zathura);
+ }
+@@ -277,6 +302,40 @@
+   }
+ }
+ 
++static void cb_surface_state(GObject* object, GParamSpec* UNUSED(pspec), gpointer UNUSED(data)) {
++  GdkToplevel* toplevel  = GDK_TOPLEVEL(object);
++  GdkToplevelState state = gdk_toplevel_get_state(toplevel);
++  const bool fullscreen  = (state & GDK_TOPLEVEL_STATE_FULLSCREEN) != 0;
++  zathura_scroll_debug_log_line("window state_change fullscreen=%d", fullscreen ? 1 : 0);
++}
++
++/* A left/right (or any other non-middle) button press anywhere on the view
++ * cancels browser-style autoscroll, same as in a browser - those buttons
++ * aren't otherwise routed through sc_mouse_scroll() (that only handles the
++ * middle button), so this needs its own gesture rather than living there.
++ * Attached with GTK_PHASE_CAPTURE so it always runs before girara's own
++ * (bubble-phase) click handling for the same press - autoscroll is already
++ * cancelled by the time the usual click action (link-follow, etc.) runs,
++ * so that action is unaffected either way. button=0 on the underlying
++ * GtkGestureSingle means "any button", matching the intent directly rather
++ * than registering one gesture per button.
++ *
++ * The middle button is deliberately excluded here: its own press/release
++ * already fully owns starting/stopping/toggling autoscroll in
++ * sc_mouse_scroll(), with its own click-vs-hold timing. Cancelling it here
++ * too, in capture phase, would race ahead of that and turn a "click to
++ * toggle off" press into cancel-then-immediately-rearm, since by the time
++ * sc_mouse_scroll() runs it would see autoscroll already inactive and
++ * (wrongly) start a fresh one instead of recognising the toggle-off. */
++static void cb_autoscroll_cancel_on_click(GtkGestureClick* gesture, gint UNUSED(n_press), double UNUSED(x),
++                                          double UNUSED(y), gpointer data) {
++  zathura_t* zathura = data;
++  if (gtk_gesture_single_get_current_button(GTK_GESTURE_SINGLE(gesture)) == GDK_BUTTON_MIDDLE) {
++    return;
++  }
++  zathura_autoscroll_cancel(zathura);
++}
++
+ void cb_view_realized(GtkWidget* widget, gpointer data) {
+   zathura_t* zathura = data;
+ 
+@@ -292,6 +351,19 @@
+   /* run the scale handler when the display scale changes */
+   g_signal_connect(G_OBJECT(surface), "notify::scale", G_CALLBACK(cb_scale_factor), zathura);
+   cb_scale_factor(NULL, NULL, zathura);
++
++  /* log fullscreen transitions to the scroll-animation debug trace */
++  if (GDK_IS_TOPLEVEL(surface) == TRUE) {
++    g_signal_connect(G_OBJECT(surface), "notify::state", G_CALLBACK(cb_surface_state), zathura);
++    cb_surface_state(G_OBJECT(surface), NULL, zathura);
++  }
++
++  /* cancel browser-style autoscroll on any click, anywhere on the view */
++  GtkGesture* autoscroll_cancel_gesture = gtk_gesture_click_new();
++  gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(autoscroll_cancel_gesture), 0);
++  gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(autoscroll_cancel_gesture), GTK_PHASE_CAPTURE);
++  gtk_widget_add_controller(widget, GTK_EVENT_CONTROLLER(autoscroll_cancel_gesture));
++  g_signal_connect(autoscroll_cancel_gesture, "pressed", G_CALLBACK(cb_autoscroll_cancel_on_click), zathura);
+ }
+ 
+ void cb_page_layout_value_changed(girara_session_t* session, const char* name, girara_setting_type_t UNUSED(type),
+--- a/zathura/main.c
++++ b/zathura/main.c
+@@ -264,6 +264,7 @@
+   g_autofree gchar* mode           = NULL;
+   g_autofree gchar* bookmark_name  = NULL;
+   g_autofree gchar* search_string  = NULL;
++  g_autofree gchar* debug_log      = NULL;
+   gboolean forkback                = false;
+   gboolean print_version           = false;
+   gint page_number                 = ZATHURA_PAGE_NUMBER_UNSPECIFIED;
+@@ -289,6 +290,8 @@
+       {"bookmark", 'b', 0, G_OPTION_ARG_STRING, &bookmark_name, _("Bookmark to go to"), "bookmark"},
+       {"find", 'f', 0, G_OPTION_ARG_STRING, &search_string, _("Search for the given phrase and display results"),
+        "string"},
++      {"debug-log", '\0', 0, G_OPTION_ARG_FILENAME, &debug_log,
++       _("Write a smooth-scroll animation debug trace to the given file"), "path"},
+       {NULL, '\0', 0, 0, NULL, NULL, NULL},
+   };
+ 
+@@ -306,6 +309,10 @@
+ 
+   girara_set_log_level_from_string(loglevel);
+ 
++  if (debug_log) {
++    zathura_set_scroll_debug_log(debug_log);
++  }
++
+ #if defined(WITH_SYNCTEX) && !defined(WITH_SANDBOX)
+   /* handle synctex forward synchronization */
+   if (synctex_fwd) {
+--- a/zathura/config.c
++++ b/zathura/config.c
+@@ -419,6 +419,10 @@
+   girara_mouse_event_add(gsession, GDK_BUTTON2_MASK, GIRARA_MOUSE_BUTTON2, sc_mouse_scroll, mode,
+                          GIRARA_EVENT_BUTTON_RELEASE, 0, NULL);
+   girara_mouse_event_add(gsession, GDK_BUTTON2_MASK, 0, sc_mouse_scroll, mode, GIRARA_EVENT_MOTION_NOTIFY, 0, NULL);
++  /* with no button held - distinct from the GDK_BUTTON2_MASK registration
++   * above - so sc_mouse_scroll() can track the pointer while browser-style
++   * autoscroll is active (armed on a middle-click release, not a drag) */
++  girara_mouse_event_add(gsession, 0, 0, sc_mouse_scroll, mode, GIRARA_EVENT_MOTION_NOTIFY, 0, NULL);
+ }
+ 
+ void config_load_default(zathura_t* zathura) {

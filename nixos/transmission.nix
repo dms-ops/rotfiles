@@ -111,16 +111,21 @@ in
 
     systemd.tmpfiles.rules = [ "d ${downloadDir} 755 ${user} users - " ];
 
-    # transmission's systemd unit runs under ProtectSystem=strict +
-    # ProtectHome=read-only, so moving a completed torrent out of downloadDir
-    # into the media library (/md/wdc-data, /md/wdc-okii) fails with EROFS -
-    # those mounts aren't in the unit's writable allowlist by default.
+    # transmission's systemd unit runs chrooted into RootDirectory=/run/transmission
+    # (see nixpkgs' transmission module), so moving a completed torrent out of
+    # downloadDir into the media library (/md/wdc-data, /md/wdc-okii) fails
+    # with EROFS - those paths don't exist at all inside that chroot. Must use
+    # BindPaths (not ReadWritePaths): BindPaths actually creates the
+    # destination and bind-mounts the host path in, matching exactly what the
+    # upstream module does for download-dir/settingsDir; ReadWritePaths only
+    # carves an exception into an already-existing path, so it silently
+    # no-ops when the path doesn't exist in the chroot yet.
     systemd.services.transmission = {
       unitConfig.RequiresMountsFor = [
         "/md/wdc-data"
         "/md/wdc-okii"
       ];
-      serviceConfig.ReadWritePaths = [
+      serviceConfig.BindPaths = [
         "/md/wdc-data"
         "/md/wdc-okii"
       ];
